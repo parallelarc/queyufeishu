@@ -6,7 +6,7 @@ const zlib = require('zlib');
 
 // ─── Configuration ───────────────────────────────────────────
 const CONFIG = {
-  host: process.env.YUQUE_HOST || 'https://xxx.yuque.com',
+  host: (process.env.YUQUE_HOST || '').trim().replace(/\/+$/, ''),
   cookieFile: process.env.YUQUE_COOKIE_FILE || path.join(__dirname, 'cookies.json'),
   outputDir: path.join(__dirname, 'docs'),
   requestDelay: 500,
@@ -174,6 +174,25 @@ function csvEscape(val) {
 }
 
 async function main() {
+  if (process.argv.slice(2).some((arg) => arg === '--help' || arg === '-h')) {
+    console.log([
+      '用法：node export.js [知识库 slug 或名称关键字]',
+      '默认导出全部知识库到 docs/。使用 --help 或 -h 查看帮助。',
+      '请将 YUQUE_HOST 设为语雀团队网址，并准备 cookies.json。',
+      '可通过 YUQUE_COOKIE_FILE 指定其他 Cookie 文件路径。',
+    ].join('\n'));
+    return;
+  }
+  if (!CONFIG.host || CONFIG.host.toLowerCase() === 'https://xxx.yuque.com') {
+    console.error('请先设置 YUQUE_HOST 为真实的语雀团队网址，例如 export YUQUE_HOST=https://myteam.yuque.com');
+    process.exitCode = 1;
+    return;
+  }
+  if (!fs.existsSync(CONFIG.cookieFile)) {
+    console.error('找不到 Cookie 文件 ' + CONFIG.cookieFile + '，请导出 cookies.json 或设置 YUQUE_COOKIE_FILE');
+    process.exitCode = 1;
+    return;
+  }
   const filter = process.argv[2]; // e.g. node export.js zxgogk
   console.log('🔑 Cookie loaded');
   fs.mkdirSync(CONFIG.outputDir, { recursive: true });
