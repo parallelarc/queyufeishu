@@ -4,7 +4,8 @@
   "description": "语雀文档上传到飞书的工具",
   "main": "upload.js",
   "scripts": {
-    "upload": "node upload.js"
+    "upload": "node upload.js",
+    "test": "node --test"
   },
   "keywords": [
     "feishu",

@@ -321,24 +321,16 @@ class FeishuApi {
     }, this.getOptions());
 
     const data = res.data || {};
-    const imageRefs = extractMarkdownImages(content, baseDir);
-    let imageIndex = 0;
-    const imageByBlockId = new Map();
     const blocks = (data.blocks || [])
       .filter((block) => block.block_type !== 1)
-      .map((block) => {
-        const convertedBlock = normalizeConvertedBlock(block);
-        if (convertedBlock.block_type === 27 && convertedBlock.block_id) {
-          const image = imageRefs[imageIndex++];
-          if (image) imageByBlockId.set(convertedBlock.block_id, image);
-        }
-        return convertedBlock;
-      });
+      .map((block) => normalizeConvertedBlock(block));
+    const firstLevelBlockIds = getFirstLevelBlockIds(data.first_level_block_ids, blocks);
+    const imageByBlockId = buildImageByBlockId(data, blocks, firstLevelBlockIds, content, baseDir);
 
     return {
       blocks,
       imageByBlockId,
-      firstLevelBlockIds: data.first_level_block_ids || [],
+      firstLevelBlockIds,
     };
   }
 
@@ -359,46 +351,30 @@ class FeishuApi {
   async createConvertedBlocks(documentId, converted, options = {}) {
     if (!converted.blocks.length) return;
     const rootBlock = await this.getRootBlock(documentId);
-    const firstLevelBlockIds = converted.firstLevelBlockIds.length
-      ? converted.firstLevelBlockIds
-      : converted.blocks.filter((block) => !block.parent_id).map((block) => block.block_id).filter(Boolean);
-    const chunkResults = [];
+    const firstLevelBlockIds = getFirstLevelBlockIds(converted.firstLevelBlockIds, converted.blocks);
     const chunks = chunkConvertedBlocks(firstLevelBlockIds, converted.blocks);
+    const imageBindings = [];
+    const usedRealBlockIds = new Set();
+    let insertIndex = options.index ?? -1;
+
     for (const chunk of chunks) {
       const res = await this.client.docx.documentBlockDescendant.create({
         path: { document_id: documentId, block_id: rootBlock.block_id },
         data: {
           children_id: chunk.childrenId,
           descendants: chunk.descendants,
-          index: options.index ?? -1,
+          index: insertIndex,
         },
       }, this.getOptions());
-      chunkResults.push(res);
+      if (insertIndex >= 0) {
+        insertIndex += chunk.childrenId.length;
+      }
+      imageBindings.push(
+        ...resolveChunkImageBindings(chunk, res, converted.imageByBlockId, usedRealBlockIds)
+      );
     }
 
-    const blockIdRelations = chunkResults.flatMap((res) => res.data?.block_id_relations || []);
-    const realBlockByTemporaryId = new Map();
-    for (const relation of blockIdRelations) {
-      if (relation.temporary_block_id && relation.block_id) {
-        realBlockByTemporaryId.set(relation.temporary_block_id, relation.block_id);
-      }
-    }
-
-    const createdImageBlocks = [];
-    for (const res of chunkResults) {
-      for (const block of res.data?.children || []) {
-        if (block.block_type === 27 && block.block_id) {
-          createdImageBlocks.push(block.block_id);
-        }
-      }
-    }
-
-    let fallbackImageIndex = 0;
-    for (const [temporaryBlockId, image] of converted.imageByBlockId.entries()) {
-      const realBlockId = realBlockByTemporaryId.get(temporaryBlockId) || createdImageBlocks[fallbackImageIndex++];
-      if (!realBlockId) {
-        throw new Error('图片块创建成功但未返回 block_id: ' + image.url);
-      }
+    for (const { realBlockId, image } of imageBindings) {
       await this.uploadAndBindImage(documentId, realBlockId, image);
     }
   }
@@ -463,35 +439,236 @@ function normalizeConvertedBlock(block) {
   return normalized;
 }
 
+function getFirstLevelBlockIds(firstLevelBlockIds, blocks) {
+  if (Array.isArray(firstLevelBlockIds) && firstLevelBlockIds.length > 0) {
+    return firstLevelBlockIds;
+  }
+
+  const blockById = new Map(blocks.map((block) => [block.block_id, block]).filter(([id]) => id));
+  const childIds = new Set();
+  for (const block of blocks) {
+    for (const childId of block.children || []) {
+      childIds.add(childId);
+    }
+  }
+
+  return blocks
+    .filter((block) => block.block_id && !blockById.has(block.parent_id) && !childIds.has(block.block_id))
+    .map((block) => block.block_id);
+}
+
+function collectImageBlockIdsInDocumentOrder(firstLevelBlockIds, blocks) {
+  const blockById = new Map(blocks.map((block) => [block.block_id, block]).filter(([id]) => id));
+  const rootIds = getFirstLevelBlockIds(firstLevelBlockIds, blocks);
+  const visited = new Set();
+  const orderedImageBlockIds = [];
+
+  for (const rootId of rootIds) {
+    for (const id of collectConvertedSubtreeIds(rootId, blockById, visited)) {
+      const block = blockById.get(id);
+      if (block?.block_type === 27 && block.block_id) {
+        orderedImageBlockIds.push(block.block_id);
+      }
+    }
+  }
+
+  for (const block of blocks) {
+    if (block.block_type === 27 && block.block_id && !visited.has(block.block_id)) {
+      visited.add(block.block_id);
+      orderedImageBlockIds.push(block.block_id);
+    }
+  }
+
+  return orderedImageBlockIds;
+}
+
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch (e) {
+    return value;
+  }
+}
+
+function normalizeImageUrlForMatch(url) {
+  const parsed = parseMarkdownImageTarget(url);
+  return safeDecodeURIComponent(parsed).replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function buildImageByBlockId(data, blocks, firstLevelBlockIds, content, baseDir) {
+  const blockById = new Map(blocks.map((block) => [block.block_id, block]).filter(([id]) => id));
+  const orderedImageBlockIds = collectImageBlockIdsInDocumentOrder(firstLevelBlockIds, blocks);
+  const imageRefs = extractMarkdownImages(content, baseDir);
+  const refEntries = imageRefs.map((ref) => ({ ref, used: false }));
+  const refsByUrl = new Map();
+
+  for (const entry of refEntries) {
+    const key = normalizeImageUrlForMatch(entry.ref.url);
+    if (!refsByUrl.has(key)) refsByUrl.set(key, []);
+    refsByUrl.get(key).push(entry);
+  }
+
+  const urlByBlockId = new Map();
+  for (const item of data.block_id_to_image_urls || []) {
+    if (item?.block_id && typeof item.image_url === 'string' && item.image_url.trim()) {
+      urlByBlockId.set(item.block_id, item.image_url.trim());
+    }
+  }
+
+  const resolved = new Map();
+
+  for (const blockId of orderedImageBlockIds) {
+    const convertedUrl = urlByBlockId.get(blockId);
+    if (!convertedUrl) continue;
+
+    const block = blockById.get(blockId);
+    const captionAlt = block?.image?.caption?.content || '';
+    const key = normalizeImageUrlForMatch(convertedUrl);
+    const candidates = refsByUrl.get(key) || [];
+    const matchedEntry = candidates.find((entry) => !entry.used);
+
+    if (matchedEntry) {
+      matchedEntry.used = true;
+      resolved.set(blockId, {
+        url: matchedEntry.ref.url,
+        alt: matchedEntry.ref.alt || captionAlt,
+        baseDir: matchedEntry.ref.baseDir,
+      });
+    } else {
+      resolved.set(blockId, {
+        url: parseMarkdownImageTarget(convertedUrl),
+        alt: captionAlt,
+        baseDir,
+      });
+    }
+  }
+
+  const unmappedBlockIds = orderedImageBlockIds.filter((blockId) => !resolved.has(blockId));
+  if (unmappedBlockIds.length > 0) {
+    const remainingRefs = refEntries.filter((entry) => !entry.used).map((entry) => entry.ref);
+    if (unmappedBlockIds.length !== remainingRefs.length) {
+      warn(
+        '飞书转换结果中的未映射图片块数量 (' + unmappedBlockIds.length +
+        ') 与 Markdown 剩余图片数量 (' + remainingRefs.length + ') 不一致，按文档顺序兜底匹配'
+      );
+    }
+    for (let i = 0; i < unmappedBlockIds.length; i++) {
+      const image = remainingRefs[i];
+      if (image) {
+        resolved.set(unmappedBlockIds[i], image);
+      }
+    }
+  }
+
+  const imageByBlockId = new Map();
+  for (const blockId of orderedImageBlockIds) {
+    if (resolved.has(blockId)) {
+      imageByBlockId.set(blockId, resolved.get(blockId));
+    }
+  }
+  return imageByBlockId;
+}
+
+function resolveChunkImageBindings(chunk, res, imageByBlockId, usedRealBlockIds) {
+  const chunkImageTempIds = chunk.descendants
+    .filter((block) => block.block_type === 27 && block.block_id && imageByBlockId.has(block.block_id))
+    .map((block) => block.block_id);
+  if (chunkImageTempIds.length === 0) return [];
+
+  const relationMap = new Map();
+  for (const relation of res.data?.block_id_relations || []) {
+    if (relation?.temporary_block_id && relation?.block_id) {
+      relationMap.set(relation.temporary_block_id, relation.block_id);
+    }
+  }
+
+  const bindings = [];
+  if (relationMap.size > 0) {
+    for (const tempId of chunkImageTempIds) {
+      const realBlockId = relationMap.get(tempId);
+      const image = imageByBlockId.get(tempId);
+      if (!realBlockId) {
+        throw new Error('图片块创建成功但 block_id_relations 缺少映射 (' + tempId + '): ' + image.url);
+      }
+      if (usedRealBlockIds.has(realBlockId)) {
+        throw new Error('图片块映射冲突，重复的 block_id (' + realBlockId + '): ' + image.url);
+      }
+      usedRealBlockIds.add(realBlockId);
+      bindings.push({ realBlockId, image });
+    }
+    return bindings;
+  }
+
+  const createdChildren = res.data?.children || [];
+  const createdImageIds = collectImageBlockIdsInDocumentOrder([], createdChildren)
+    .filter((id) => !usedRealBlockIds.has(id));
+  if (createdImageIds.length !== chunkImageTempIds.length) {
+    throw new Error(
+      '图片块创建成功但未返回 block_id_relations，且返回的图片块数量 (' + createdImageIds.length +
+      ') 与预期 (' + chunkImageTempIds.length + ') 不一致'
+    );
+  }
+
+  for (let i = 0; i < chunkImageTempIds.length; i++) {
+    const tempId = chunkImageTempIds[i];
+    const realBlockId = createdImageIds[i];
+    const image = imageByBlockId.get(tempId);
+    usedRealBlockIds.add(realBlockId);
+    bindings.push({ realBlockId, image });
+  }
+  return bindings;
+}
+
 function chunkConvertedBlocks(firstLevelBlockIds, blocks) {
   const maxDescendantsPerRequest = 1000;
+  const maxImagesPerRequest = 20;
   const blockById = new Map(blocks.map((block) => [block.block_id, block]).filter(([id]) => id));
   const chunks = [];
   let currentChildren = [];
+  let currentOrderedIds = [];
   let currentIds = new Set();
+  let currentImageCount = 0;
 
   const flush = () => {
     if (!currentChildren.length) return;
     chunks.push({
       childrenId: currentChildren,
-      descendants: blocks.filter((block) => currentIds.has(block.block_id)),
+      descendants: currentOrderedIds.map((id) => blockById.get(id)).filter(Boolean),
     });
     currentChildren = [];
+    currentOrderedIds = [];
     currentIds = new Set();
+    currentImageCount = 0;
   };
 
   for (const blockId of firstLevelBlockIds) {
     const subtreeIds = collectConvertedSubtreeIds(blockId, blockById);
-    if (currentIds.size > 0 && currentIds.size + subtreeIds.length > maxDescendantsPerRequest) {
+    if (!subtreeIds.length) continue;
+
+    const subtreeImageCount = subtreeIds.filter((id) => blockById.get(id)?.block_type === 27).length;
+    if (
+      currentIds.size > 0 &&
+      (currentIds.size + subtreeIds.length > maxDescendantsPerRequest ||
+        currentImageCount + subtreeImageCount > maxImagesPerRequest)
+    ) {
       flush();
     }
 
     if (subtreeIds.length > maxDescendantsPerRequest) {
       warn('单个顶层块超过飞书单次写入限制，尝试单独写入: ' + blockId + ' (' + subtreeIds.length + ' blocks)');
     }
+    if (subtreeImageCount > maxImagesPerRequest) {
+      warn('单个顶层块包含图片数超过飞书单次写入上限，尝试单独写入: ' + blockId + ' (' + subtreeImageCount + ' images)');
+    }
 
     currentChildren.push(blockId);
-    for (const id of subtreeIds) currentIds.add(id);
+    for (const id of subtreeIds) {
+      if (!currentIds.has(id)) {
+        currentIds.add(id);
+        currentOrderedIds.push(id);
+      }
+    }
+    currentImageCount += subtreeImageCount;
   }
 
   flush();
@@ -512,26 +689,87 @@ function collectConvertedSubtreeIds(blockId, blockById, visited = new Set()) {
   return ids;
 }
 
+function updateFenceState(line, fenceState) {
+  if (!fenceState) {
+    const openMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!openMatch) return { nextFence: null, isFenceLine: false };
+    const marker = openMatch[1];
+    const info = openMatch[2];
+    if (marker[0] === '`' && info.includes('`')) {
+      return { nextFence: null, isFenceLine: false };
+    }
+    return {
+      nextFence: { char: marker[0], length: marker.length },
+      isFenceLine: true,
+    };
+  }
+
+  const closeRegex = new RegExp(`^ {0,3}${fenceState.char}{${fenceState.length},}[ \\t]*$`);
+  if (closeRegex.test(line)) {
+    return { nextFence: null, isFenceLine: true };
+  }
+  return { nextFence: fenceState, isFenceLine: false };
+}
+
+function maskInlineCode(line) {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      out += line[i];
+      i++;
+      continue;
+    }
+    let tickEnd = i;
+    while (tickEnd < line.length && line[tickEnd] === '`') tickEnd++;
+    const tickLen = tickEnd - i;
+    const ticks = line.slice(i, tickEnd);
+    let closeIdx = -1;
+    let searchPos = tickEnd;
+    while (searchPos < line.length) {
+      const found = line.indexOf(ticks, searchPos);
+      if (found === -1) break;
+      const beforeOk = found === 0 || line[found - 1] !== '`';
+      const afterOk = found + tickLen >= line.length || line[found + tickLen] !== '`';
+      if (beforeOk && afterOk) {
+        closeIdx = found;
+        break;
+      }
+      searchPos = found + 1;
+    }
+    if (closeIdx !== -1) {
+      out += ' '.repeat(closeIdx + tickLen - i);
+      i = closeIdx + tickLen;
+    } else {
+      out += ticks;
+      i = tickEnd;
+    }
+  }
+  return out;
+}
+
 function extractMarkdownImages(markdown, baseDir) {
   const images = [];
   const parts = String(markdown || '').split(/(\r?\n)/);
-  let inCodeBlock = false;
+  let fenceState = null;
 
   for (let i = 0; i < parts.length; i += 2) {
     const line = parts[i];
-    const trimmedLine = line.trim();
-    if (trimmedLine.startsWith('```')) {
-      inCodeBlock = !inCodeBlock;
+    const { nextFence, isFenceLine } = updateFenceState(line, fenceState);
+    if (isFenceLine) {
+      fenceState = nextFence;
       continue;
     }
-    if (inCodeBlock) continue;
+    if (fenceState) continue;
 
+    const scanLine = maskInlineCode(line);
     const imageRegex = markdownImageRegex();
     let match;
-    while ((match = imageRegex.exec(line)) !== null) {
+    while ((match = imageRegex.exec(scanLine)) !== null) {
+      const originalAlt = line.slice(match.index + 2, match.index + 2 + match[1].length);
       images.push({
         url: parseMarkdownImageTarget(match[2]),
-        alt: match[1].trim(),
+        alt: originalAlt.trim(),
         baseDir,
       });
     }
@@ -669,21 +907,21 @@ async function localizeMarkdownImages(markdownRoot, imageAssetDir) {
 
 async function rewriteMarkdownImageLinks(markdown, filePath, assetRoot, cache, stats) {
   const parts = markdown.split(/(\r?\n)/);
-  let inCodeBlock = false;
+  let fenceState = null;
   let output = '';
 
   for (let i = 0; i < parts.length; i += 2) {
     const line = parts[i];
     const newline = parts[i + 1] || '';
-    const trimmedLine = line.trim();
+    const { nextFence, isFenceLine } = updateFenceState(line, fenceState);
 
-    if (trimmedLine.startsWith('```')) {
+    if (isFenceLine) {
       output += line + newline;
-      inCodeBlock = !inCodeBlock;
+      fenceState = nextFence;
       continue;
     }
 
-    if (inCodeBlock) {
+    if (fenceState) {
       output += line + newline;
       continue;
     }
@@ -696,13 +934,14 @@ async function rewriteMarkdownImageLinks(markdown, filePath, assetRoot, cache, s
 }
 
 async function rewriteMarkdownImageLine(line, filePath, assetRoot, cache, stats) {
+  const scanLine = maskInlineCode(line);
   const imageRegex = markdownImageRegex();
   let result = '';
   let lastIndex = 0;
   let changed = false;
   let match;
 
-  while ((match = imageRegex.exec(line)) !== null) {
+  while ((match = imageRegex.exec(scanLine)) !== null) {
     stats.imagesFound++;
 
     const rawTarget = match[2].trim();
@@ -715,7 +954,8 @@ async function rewriteMarkdownImageLine(line, filePath, assetRoot, cache, stats)
     stats.remoteImages++;
     const localImagePath = await getLocalImageForUrl(imageUrl, assetRoot, cache, stats);
     const relativePath = toMarkdownPath(path.relative(path.dirname(filePath), localImagePath));
-    const replacement = `![${match[1]}](${relativePath})`;
+    const originalAlt = line.slice(match.index + 2, match.index + 2 + match[1].length);
+    const replacement = `![${originalAlt}](${relativePath})`;
 
     result += line.slice(lastIndex, match.index) + replacement;
     lastIndex = match.index + match[0].length;
@@ -785,7 +1025,7 @@ async function loadImagePayload(imageUrl, baseDir) {
 
   const imagePath = path.isAbsolute(imageUrl)
     ? imageUrl
-    : path.resolve(baseDir, decodeURIComponent(imageUrl));
+    : path.resolve(baseDir, safeDecodeURIComponent(imageUrl));
 
   const buffer = fs.readFileSync(imagePath);
   return {
@@ -1065,8 +1305,27 @@ async function main() {
   );
 }
 
-main().catch(e => {
-  error('程序异常: ' + e.message);
-  console.error(e);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch(e => {
+    error('程序异常: ' + e.message);
+    console.error(e);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = {
+  FeishuApi,
+  normalizeMarkdownForConvert,
+  normalizeConvertedBlock,
+  getFirstLevelBlockIds,
+  collectImageBlockIdsInDocumentOrder,
+  buildImageByBlockId,
+  resolveChunkImageBindings,
+  chunkConvertedBlocks,
+  extractMarkdownImages,
+  rewriteMarkdownImageLinks,
+  buildLocalImagePath,
+  parseMarkdownImageTarget,
+  maskInlineCode,
+  updateFenceState,
+};
